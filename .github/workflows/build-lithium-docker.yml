@@ -279,12 +279,15 @@ jobs:
         # 镜像级硬校验：从 Image.gz-dtb 解出内嵌 IKCFG，核对 Docker 关键项。
         # 防止「构建日志绿但产物配置错」再次发生（run7/run17 教训：IKCFG 嵌的是旧 defconfig）。
         python3 - "${KERNEL_IMAGE_NAME}" <<'PYEOF'
-        import gzip, re, sys
-        data = open(sys.argv[1], 'rb').read()
-        idx = data.find(b'IKCFG_ST')
+        import zlib, gzip, re, sys
+        raw = open('out/arch/arm64/boot/' + sys.argv[1], 'rb').read()
+        # Image.gz-dtb = gzip(Image) + dtb：先解第一个 gzip member 得到 Image 本体
+        d = zlib.decompressobj(31)
+        img = d.decompress(raw)
+        idx = img.find(b'IKCFG_ST')
         assert idx > 0, "镜像内未找到 IKCFG_ST（CONFIG_IKCONFIG 丢失？）"
-        end = data.find(b'IKCFG_ED', idx)
-        cfg = gzip.decompress(data[idx+8:end]).decode(errors='replace')
+        end = img.find(b'IKCFG_ED', idx)
+        cfg = gzip.decompress(img[idx+8:end]).decode(errors='replace')
         banner = re.search(r'Linux/arm64 [\d.]+', cfg)
         print("内嵌 config banner:", banner.group(0) if banner else "?")
         required = ["PID_NS","UTS_NS","IPC_NS","NET_NS","CGROUPS","CGROUP_DEVICE",
