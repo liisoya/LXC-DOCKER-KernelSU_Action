@@ -418,6 +418,8 @@ extern int ksu_handle_input_handle_event(unsigned int *type, unsigned int *code,
 #endif
 #ifdef CONFIG_KSU_MANUAL_HOOK
 extern bool ksu_input_hook __read_mostly;
+extern __attribute__((cold)) int ksu_handle_input_handle_event(
+	unsigned int *type, unsigned int *code, int *value);
 #endif"""
 assert a1 in s, "input decl 未匹配"
 s = s.replace(a1, b1, 1)
