@@ -82,15 +82,15 @@ jobs:
         # 主仓 gitlink 把 KernelSU 钉在旧提交（KSU_VERSION≈30701），新管理器要求 ≥35080。
         # 按 A 方案：以 ReSukiSU main 最新为准，浅拉后检出足够新的提交。
         KSU_MIN=${KSU_MIN:-35080}
-        # --shallow-submodules 会把子模块 clone 成 depth=1，git rev-list 只数到 1，
-        # 版本算出来是假的 30900。先 unshallow 再计数。
-        ( cd android-kernel/KernelSU \
-          && git fetch --unshallow https://github.com/ReSukiSU/ReSukiSU main \
-          && cnt=$(git rev-list --count FETCH_HEAD) \
-          && ver=$((30000 + cnt + 700)) \
-          && if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi \
-          && git checkout FETCH_HEAD \
-          && echo "KernelSU 更新到 $(git log -1 --format='%h %cd' --date=short)，KSU_VERSION=$ver" )
+        # 注意：不能对 --shallow-submodules 的现有仓库做 unshallow/fetch
+        # （会报 "shallow file has changed since we read it"）。直接全新完整 clone，
+        # KSU_VERSION = 30000 + rev-list --count HEAD + 700，必须全历史才数得对。
+        rm -rf android-kernel/KernelSU
+        git clone https://github.com/ReSukiSU/ReSukiSU android-kernel/KernelSU
+        cnt=$(cd android-kernel/KernelSU && git rev-list --count HEAD)
+        ver=$((30000 + cnt + 700))
+        if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi
+        echo "KernelSU 更新到 $(cd android-kernel/KernelSU && git log -1 --format='%h %cd' --date=short)，KSU_VERSION=$ver"
         test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
         # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效，这里直接写进 defconfig
         grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "arch/arm64/configs/${KERNEL_CONFIG}" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "arch/arm64/configs/${KERNEL_CONFIG}"
