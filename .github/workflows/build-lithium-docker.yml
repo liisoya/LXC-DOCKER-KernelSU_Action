@@ -82,8 +82,10 @@ jobs:
         # 主仓 gitlink 把 KernelSU 钉在旧提交（KSU_VERSION≈30701），新管理器要求 ≥35080。
         # 按 A 方案：以 ReSukiSU main 最新为准，浅拉后检出足够新的提交。
         KSU_MIN=${KSU_MIN:-35080}
+        # --shallow-submodules 会把子模块 clone 成 depth=1，git rev-list 只数到 1，
+        # 版本算出来是假的 30900。先 unshallow 再计数。
         ( cd android-kernel/KernelSU \
-          && git fetch --depth 200 https://github.com/ReSukiSU/ReSukiSU main \
+          && git fetch --unshallow https://github.com/ReSukiSU/ReSukiSU main \
           && cnt=$(git rev-list --count FETCH_HEAD) \
           && ver=$((30000 + cnt + 700)) \
           && if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi \
