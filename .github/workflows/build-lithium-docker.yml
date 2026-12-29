@@ -248,6 +248,17 @@ jobs:
         key: build-kernel-lithium-docker-4.4
         max-size: 2G
 
+    - name: 修正 /proc/config.gz 内嵌配置源
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        # kernel/configs.c 用 #include "config_data.h" 把 config 文本直嵌进 vmlinux，
+        # kernel/Makefile 里 config_data.gz 固定依赖 4.4.153 时代的 msmcortex-perf_expanded_defconfig，
+        # 与 out/.config 无关 → /proc/config.gz 永远是旧配置（run7/run17 实测踩坑）。
+        # 改依赖为 out/.config，让 /proc/config.gz 反映真实编译配置。
+        sed -i 's#^\$(obj)/config_data\.gz: arch/arm64/configs/msmcortex-perf_expanded_defconfig FORCE#$(obj)/config_data.gz: out/.config FORCE#' kernel/Makefile
+        grep -n 'config_data.gz:' kernel/Makefile
+
     - name: 编译内核
       run: |
         set -e
@@ -265,6 +276,26 @@ jobs:
         ls -la out/arch/arm64/boot/ | head -20
         test -f "out/arch/arm64/boot/${KERNEL_IMAGE_NAME}" || { echo "::error::未生成 ${KERNEL_IMAGE_NAME}"; exit 1; }
         stat -c '%n %s 字节' "out/arch/arm64/boot/${KERNEL_IMAGE_NAME}"
+        # 镜像级硬校验：从 Image.gz-dtb 解出内嵌 IKCFG，核对 Docker 关键项。
+        # 防止「构建日志绿但产物配置错」再次发生（run7/run17 教训：IKCFG 嵌的是旧 defconfig）。
+        python3 - "${KERNEL_IMAGE_NAME}" <<'PYEOF'
+        import gzip, re, sys
+        data = open(sys.argv[1], 'rb').read()
+        idx = data.find(b'IKCFG_ST')
+        assert idx > 0, "镜像内未找到 IKCFG_ST（CONFIG_IKCONFIG 丢失？）"
+        end = data.find(b'IKCFG_ED', idx)
+        cfg = gzip.decompress(data[idx+8:end]).decode(errors='replace')
+        banner = re.search(r'Linux/arm64 [\d.]+', cfg)
+        print("内嵌 config banner:", banner.group(0) if banner else "?")
+        required = ["PID_NS","UTS_NS","IPC_NS","NET_NS","CGROUPS","CGROUP_DEVICE",
+                    "CGROUP_PIDS","CGROUP_FREEZER","CPUSETS","CGROUP_CPUACCT",
+                    "MEMCG","BLK_CGROUP","VETH","BRIDGE","OVERLAY_FS","SYSVIPC",
+                    "POSIX_MQUEUE","NF_NAT","IP_NF_NAT","IP_NF_FILTER","TUN","SECCOMP"]
+        bad = [k for k in required if f"CONFIG_{k}=y" not in cfg]
+        if bad:
+            print("::error::镜像内嵌配置缺失: " + ",".join(bad)); sys.exit(1)
+        print("镜像级配置校验通过：22 项 Docker 关键配置全部 =y")
+        PYEOF
 
     - name: 打包 AnyKernel3
       run: |
