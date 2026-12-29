@@ -98,6 +98,11 @@ jobs:
         CFG="arch/arm64/configs/${KERNEL_CONFIG}"
         test -f "$CFG" || { echo "::error::defconfig 不存在: $CFG"; exit 1; }
         grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
+        # ReSukiSU main(177b014) 的 SuSFS Inline 分支引用 susfs_*_proc_no_su，
+        # 但基线树 SUSFS v2.2.0 没有这些符号（sucompat.h 编译报 implicit declaration）。
+        # Kbuild 里 MANUAL_HOOK 优先于 SUSFS，显式关掉走 manual hook。
+        sed -i 's/^CONFIG_KSU_SUSFS=y/# CONFIG_KSU_SUSFS is not set/' "$CFG"
+        grep -E "^#? ?CONFIG_KSU_(SUSFS|MANUAL_HOOK)" "$CFG" | head
 
     - name: 应用 cgroup/runc 定点补丁
       run: |
