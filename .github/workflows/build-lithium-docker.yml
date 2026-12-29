@@ -79,7 +79,19 @@ jobs:
         cd $GITHUB_WORKSPACE/kernel_workspace
         git clone ${KERNEL_SOURCE} -b ${KERNEL_SOURCE_BRANCH} android-kernel \
           --depth=1 --recurse-submodules --shallow-submodules
-        test -e android-kernel/drivers/kernelsu && echo "ReSukiSU 子模块就绪"
+        # 主仓 gitlink 把 KernelSU 钉在旧提交（KSU_VERSION≈30701），新管理器要求 ≥35080。
+        # 按 A 方案：以 ReSukiSU main 最新为准，浅拉后检出足够新的提交。
+        KSU_MIN=${KSU_MIN:-35080}
+        ( cd android-kernel/KernelSU \
+          && git fetch --depth 200 https://github.com/ReSukiSU/ReSukiSU main \
+          && cnt=$(git rev-list --count FETCH_HEAD) \
+          && ver=$((30000 + cnt + 700)) \
+          && if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi \
+          && git checkout FETCH_HEAD \
+          && echo "KernelSU 更新到 $(git log -1 --format='%h %cd' --date=short)，KSU_VERSION=$ver" )
+        test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
+        # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效，这里直接写进 defconfig
+        grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "arch/arm64/configs/${KERNEL_CONFIG}" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "arch/arm64/configs/${KERNEL_CONFIG}"
 
     - name: 应用 cgroup/runc 定点补丁
       run: |
