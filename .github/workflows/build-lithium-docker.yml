@@ -92,8 +92,11 @@ jobs:
         if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi
         echo "KernelSU 更新到 $(cd android-kernel/KernelSU && git log -1 --format='%h %cd' --date=short)，KSU_VERSION=$ver"
         test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
-        # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效，这里直接写进 defconfig
-        grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "arch/arm64/configs/${KERNEL_CONFIG}" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "arch/arm64/configs/${KERNEL_CONFIG}"
+        # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效。
+        # 注意 KERNEL_CONFIG 是相对 arch/arm64/configs/ 的路径（含 vendor/xiaomi/ 前缀），别重复拼。
+        CFG="arch/arm64/configs/${KERNEL_CONFIG}"
+        test -f "$CFG" || { echo "::error::defconfig 不存在: $CFG"; exit 1; }
+        grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
 
     - name: 应用 cgroup/runc 定点补丁
       run: |
