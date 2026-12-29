@@ -94,6 +94,7 @@ jobs:
         test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
         # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效。
         # 注意 KERNEL_CONFIG 是相对 arch/arm64/configs/ 的路径（含 vendor/xiaomi/ 前缀），别重复拼。
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         CFG="arch/arm64/configs/${KERNEL_CONFIG}"
         test -f "$CFG" || { echo "::error::defconfig 不存在: $CFG"; exit 1; }
         grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
