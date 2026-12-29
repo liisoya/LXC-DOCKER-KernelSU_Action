@@ -41,25 +41,38 @@ jobs:
         sudo apt-get update
         sudo -E apt-get -y -qq install git make bc bison ccache openssl zip unzip kmod cpio flex \
           libelf-dev curl libssl-dev libtfm-dev wget device-tree-compiler ca-certificates python3 \
-          binutils binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+          binutils binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi \
+          clang lld llvm gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi gcc-arm-linux-gnueabihf
         mkdir -p $GITHUB_WORKSPACE/kernel_workspace
 
     - name: 下载工具链
       run: |
         set -e
         cd $GITHUB_WORKSPACE/kernel_workspace
-        # 优先用与作者构建一致的 AOSP clang（设备树 TARGET_KERNEL_CLANG_VERSION := r563880c）
-        if curl -fsSL --retry 3 -o clang.tar.gz \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android16-release/${CLANG_VERSION}.tar.gz"; then
-          mkdir -p clang-aosp && tar -C clang-aosp -zxf clang.tar.gz
-          echo "AOSP clang: $(clang-aosp/bin/clang --version | head -1)"
-        else
-          echo "::warning::AOSP clang 拉取失败，回退 ZyC clang 20"
-          rm -f clang.tar.gz
-          wget -q https://github.com/ZyCromerZ/Clang/releases/download/20.0.0git-20250129-release/Clang-20.0.0git-20250129.tar.gz
-          mkdir -p clang-zyc && tar -C clang-zyc -zxf Clang-20.0.0git-20250129.tar.gz
-          echo "ZyC clang: $(clang-zyc/bin/clang --version | head -1)"
+        # 固定用 ZyC clang 20（自带 clang/ld.lld/llvm-*，不依赖 GNU binutils）
+        ZYC_URL="https://github.com/ZyCromerZ/Clang/releases/download/20.0.0git-20250129-release/Clang-20.0.0git-20250129.tar.gz"
+        if ! curl -fsSL --retry 3 -o clang-zyc.tar.gz "$ZYC_URL"; then
+          echo "::warning::ZyC clang 拉取失败"
+          exit 1
         fi
+        mkdir -p clang-zyc && tar -C clang-zyc -zxf clang-zyc.tar.gz
+        BIN="$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin"
+        # ZyC clang 20 的 ld.lld 依赖 libxml2.so.2 / zlib / libzstd；runner 缺这些运行库时
+        # ld.lld 会静默失败（exit 127），此时退回 apt 自带的 clang+binutils（vince-A17 同款形态）。
+        TOOLCHAIN="$BIN"
+        if "$BIN/ld.lld" --version >/dev/null 2>&1 && "$BIN/clang" --version >/dev/null 2>&1; then
+          echo "ZyC clang 20 自检通过：$("$BIN/clang" --version | head -1)"
+        else
+          echo "::warning::ZyC clang 运行库不完整，回退 apt clang（vince-A17 flow）"
+          echo "$BIN/ld.lld: $("$BIN/ld.lld" --version 2>&1 | head -1)"
+          TOOLCHAIN=""
+        fi
+        if [ -n "$TOOLCHAIN" ]; then
+          echo "$TOOLCHAIN" >> $GITHUB_PATH
+        fi
+        echo "TOOLCHAIN_BIN=$TOOLCHAIN" >> $GITHUB_ENV
+        command -v clang && clang --version | head -1
+        command -v ld || true
 
     - name: 下载内核源码（含 ReSukiSU 子模块）
       run: |
@@ -79,36 +92,29 @@ jobs:
       run: |
         set -e
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
-        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
-        make O=out ARCH=arm64 ${KERNEL_CONFIG}
-        # LineageOS 的 TARGET_KERNEL_CONFIG 多值即「主 defconfig + 片段」合并语义
-        if [ -x scripts/kconfig/merge_config.sh ]; then
-          ./scripts/kconfig/merge_config.sh -O out -m out/.config "arch/arm64/configs/${KERNEL_CONFIG_FRAGMENT}"
-        else
-          cat "arch/arm64/configs/${KERNEL_CONFIG_FRAGMENT}" >> out/.config
-        fi
+        mkdir -p out
+        export PATH="${TOOLCHAIN_BIN:-/usr/bin}:$PATH"
+        # vince-A17 简化 flow：设备片段先追加进 defconfig 再 make（等价 TARGET_KERNEL_CONFIG 多值合并）
+        cat "arch/arm64/configs/${KERNEL_CONFIG_FRAGMENT}" >> "arch/arm64/configs/${KERNEL_CONFIG}"
+        make O=out ARCH=arm64 CC=clang ${KERNEL_CONFIG}
+        grep -q "CONFIG_MACH_XIAOMI_A8=y" out/.config || { echo "::error::lithium 片段未进入 .config"; exit 1; }
 
     - name: 写入 Docker 配置增量
       run: |
         set -e
+        set -o pipefail
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         CFG=out/.config
         ENABLE_USER_NS="${{ github.event.inputs.enable_user_ns || 'false' }}"
 
-        # 只写源码树里真实存在的 Kconfig 符号，避免把无效行塞进 .config
-        SYMS=$(find . -maxdepth 3 -name 'Kconfig*' -type f -print0 2>/dev/null \
-               | xargs -0 grep -hE '^[[:space:]]*config[[:space:]]+[A-Z0-9_]+' 2>/dev/null \
-               | awk '{print $2}' | sort -u)
-        has() { echo "$SYMS" | grep -qx "$1"; }
-        add=0; skip=0
+        # 不要用 find -maxdepth 3 去扫 Kconfig：init/Kconfig 在第 2 层、drivers 下更深，
+        # 活跃符号必须交给 olddefconfig 用真实 Kconfig 解析（未声明符号会被直接丢弃，
+        # 依赖不满足的符号会被降级为 is not set）。必须先写 min/max 再 olddefconfig。
+        add=0
         set_opt() {
           k="${1#CONFIG_}"
-          if has "$k"; then
-            sed -i "/^\(# \)\?CONFIG_${k}[= ]/d" "$CFG"
-            echo "CONFIG_${k}=${2}" >> "$CFG"; add=$((add+1))
-          else
-            echo "  跳过 ${k}（源码树无此符号）"; skip=$((skip+1))
-          fi
+          sed -i "/^\(# \)\?CONFIG_${k}[= ]/d" "$CFG"
+          echo "CONFIG_${k}=${2}" >> "$CFG"; add=$((add+1))
         }
         set_disabled() {
           k="${1#CONFIG_}"
@@ -116,11 +122,17 @@ jobs:
           echo "# CONFIG_${k} is not set" >> "$CFG"; add=$((add+1))
         }
 
+        # 参考 vince-A17 简化路线：显式关闭 LTO。4.4 内核 CONFIG_LTO_CLANG=y 时强制走
+        # ld.lld 或 GNU gold+LLVMgold.so（runner 无 LLVMgold.so），关掉才贴合低端机简化配置。
+        set_disabled CONFIG_LTO_CLANG
+        set_disabled CONFIG_LTO_CLANG_THIN
+
         # 命名空间：实测 /proc/self/ns 只有 cgroup/mnt/net，runc 每次都要 pid/uts/ipc
         set_opt CONFIG_NAMESPACES y
         set_opt CONFIG_PID_NS y
         set_opt CONFIG_UTS_NS y
         set_opt CONFIG_IPC_NS y
+        set_opt CONFIG_NET_NS y
         [ "$ENABLE_USER_NS" = "true" ] && set_opt CONFIG_USER_NS y || echo "  USER_NS 保持关闭"
 
         # cgroup：/proc/cgroups 已有 cpu/cpuacct/cpuset/blkio/memory/freezer，缺 device 与 pids
@@ -133,6 +145,8 @@ jobs:
         set_opt CONFIG_CPUSETS y
         set_opt CONFIG_CGROUP_CPUACCT y
         set_opt CONFIG_MEMCG y
+        # MEMCG 在 4.4 依赖 cgroup 公共选项之外的 MEMCG_KMEM 子项（可选）
+        set_opt CONFIG_MEMCG_KMEM y
         set_opt CONFIG_BLK_CGROUP y
 
         # 网络：ip_tables_matches 缺 addrtype；缺 veth 则 docker0 无法接容器
@@ -168,20 +182,34 @@ jobs:
         # Android paranoid network 会按 gid 限制联网，容器内会直接没网
         set_disabled CONFIG_ANDROID_PARANOID_NETWORK
 
-        echo "写入 $add 项，跳过 $skip 项"
+        echo "写入 $add 项（含禁用项）"
+        echo "== 写入后 LTO 状态 =="
+        grep -E "^(# )?CONFIG_LTO_CLANG" out/.config || true
+        # 立刻用真实 Kconfig 收敛：丢弃未声明符号、按依赖降级不满足项
+        export PATH="${TOOLCHAIN_BIN:-/usr/bin}:$PATH"
+        make O=out ARCH=arm64 olddefconfig
+        echo "== olddefconfig 后关键项 =="
+        for k in PID_NS UTS_NS IPC_NS CGROUPS CGROUP_DEVICE CGROUP_PIDS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP VETH BRIDGE NETFILTER_XT_MATCH_ADDRTYPE IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_TARGET_MASQUERADE OVERLAY_FS SYSVIPC POSIX_MQUEUE TMPFS_XATTR SECCOMP SECCOMP_FILTER KEYS; do
+          printf '%-36s %s\n' "CONFIG_$k" "$(grep -E "^(# )?CONFIG_${k}(=| is not set)" out/.config | head -1)"
+        done
 
     - name: 收敛配置并核对关键项
       run: |
         set -e
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
-        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
+        export PATH="${TOOLCHAIN_BIN:-/usr/bin}:$PATH"
+        echo "clang: $(clang --version | head -1)"
+        echo "ld.lld: $(ld.lld --version | head -1 2>/dev/null || echo MISSING)"
+        echo "llvm-ar: $(llvm-ar --version | head -1 2>/dev/null || echo MISSING)"
         make O=out ARCH=arm64 olddefconfig
+        echo "===== LTO 状态（必须 is not set） ====="
+        grep -E "^(# )?CONFIG_LTO_CLANG" out/.config || true
         echo "===== 关键配置核对 ====="
         for k in PID_NS UTS_NS IPC_NS CGROUP_DEVICE CGROUP_PIDS VETH \
                  NETFILTER_XT_MATCH_ADDRTYPE OVERLAY_FS MEMCG SYSVIPC KSU KSU_SUSFS; do
           printf '%-34s %s\n' "CONFIG_$k" "$(grep -E "^(# )?CONFIG_${k}(=| is not set)" out/.config | head -1)"
         done
-        for k in PID_NS UTS_NS IPC_NS CGROUP_DEVICE VETH; do
+        for k in NAMESPACES PID_NS UTS_NS IPC_NS CGROUPS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP VETH BRIDGE OVERLAY_FS SYSVIPC POSIX_MQUEUE SECCOMP SECCOMP_FILTER; do
           grep -qE "^CONFIG_${k}=y" out/.config || { echo "::error::关键配置缺失 CONFIG_${k}=y"; exit 1; }
         done
 
@@ -195,16 +223,12 @@ jobs:
       run: |
         set -e
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
-        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
+        export PATH="${TOOLCHAIN_BIN:-/usr/bin}:$PATH"
         export KBUILD_BUILD_USER=lithium KBUILD_BUILD_HOST=docker
         JOBS=$(nproc --all)
         make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" \
           CROSS_COMPILE="aarch64-linux-gnu-" CROSS_COMPILE_ARM32="arm-linux-gnueabi-" \
-          LLVM=1 LLVM_IAS=1 || {
-            echo "::warning::LLVM=1 组合失败，回退 GNU binutils 重试"
-            make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" CLANG_TRIPLE=aarch64-linux-gnu- \
-              CROSS_COMPILE="aarch64-linux-gnu-" CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
-          }
+          LLVM=1 LLVM_IAS=1
 
     - name: 检查产物
       run: |
