@@ -104,6 +104,12 @@ jobs:
         sed -i 's/^CONFIG_KSU_SUSFS=y/# CONFIG_KSU_SUSFS is not set/' "$CFG"
         grep -E "^#? ?CONFIG_KSU_(SUSFS|MANUAL_HOOK)" "$CFG" | head
 
+    - name: 应用 BakaSU manual hook 补丁
+      run: |
+        chmod +x scripts/kernel-fix/apply-bakasu-manual-hooks.sh
+        ./scripts/kernel-fix/apply-bakasu-manual-hooks.sh \
+          "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
+
     - name: 应用 cgroup/runc 定点补丁
       run: |
         chmod +x scripts/apply-droidspaces-patches.sh
