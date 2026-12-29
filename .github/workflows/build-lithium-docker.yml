@@ -1,0 +1,243 @@
+name: Lithium(小米 MIX) Docker 4.4 内核
+# 自包含工作流：所有配置增量内联，只依赖仓库已有的 scripts/apply-droidspaces-patches.sh 与 patches/
+#
+# 基线: Inkypen79/android_kernel_xiaomi_msm8996 @ resukisu
+#       (4.4.302-cip112 + ReSukiSU v4.2.0-rc1 + SUSFS v2.2.0，设备当前运行内核即此分支产物)
+# 配置增量来源: 真机探针(见 docs/CONTEXT.md)，不是 /proc/config.gz
+
+on:
+  workflow_dispatch:
+    inputs:
+      enable_user_ns:
+        description: '启用 USER_NS（rootful docker 不需要，默认 false）'
+        required: false
+        default: 'false'
+  push:
+    tags:
+      - 'lithium-*'
+
+env:
+  KERNEL_SOURCE: https://github.com/Inkypen79/android_kernel_xiaomi_msm8996
+  KERNEL_SOURCE_BRANCH: resukisu
+  KERNEL_CONFIG: vendor/xiaomi/mi8996_defconfig
+  KERNEL_CONFIG_FRAGMENT: vendor/xiaomi/lithium.config
+  KERNEL_IMAGE_NAME: Image.gz-dtb
+  CLANG_VERSION: clang-r563880c
+
+jobs:
+  build:
+    name: Build lithium docker kernel
+    runs-on: ubuntu-latest
+    if: github.event.repository.owner.id == github.event.sender.id
+
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: 计算产物名
+      run: echo "KERNEL_ZIP_NAME=lithium_docker_4.4_$(date +%Y%m%d%H%M)" >> $GITHUB_ENV
+
+    - name: 构建编译环境
+      run: |
+        sudo apt-get update
+        sudo -E apt-get -y -qq install git make bc bison ccache openssl zip unzip kmod cpio flex \
+          libelf-dev curl libssl-dev libtfm-dev wget device-tree-compiler ca-certificates python3 \
+          binutils binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
+        mkdir -p $GITHUB_WORKSPACE/kernel_workspace
+
+    - name: 下载工具链
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace
+        # 优先用与作者构建一致的 AOSP clang（设备树 TARGET_KERNEL_CLANG_VERSION := r563880c）
+        if curl -fsSL --retry 3 -o clang.tar.gz \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/android16-release/${CLANG_VERSION}.tar.gz"; then
+          mkdir -p clang-aosp && tar -C clang-aosp -zxf clang.tar.gz
+          echo "AOSP clang: $(clang-aosp/bin/clang --version | head -1)"
+        else
+          echo "::warning::AOSP clang 拉取失败，回退 ZyC clang 20"
+          rm -f clang.tar.gz
+          wget -q https://github.com/ZyCromerZ/Clang/releases/download/20.0.0git-20250129-release/Clang-20.0.0git-20250129.tar.gz
+          mkdir -p clang-zyc && tar -C clang-zyc -zxf Clang-20.0.0git-20250129.tar.gz
+          echo "ZyC clang: $(clang-zyc/bin/clang --version | head -1)"
+        fi
+
+    - name: 下载内核源码（含 ReSukiSU 子模块）
+      run: |
+        cd $GITHUB_WORKSPACE/kernel_workspace
+        git clone ${KERNEL_SOURCE} -b ${KERNEL_SOURCE_BRANCH} android-kernel \
+          --depth=1 --recurse-submodules --shallow-submodules
+        test -e android-kernel/drivers/kernelsu && echo "ReSukiSU 子模块就绪"
+
+    - name: 应用 cgroup/runc 定点补丁
+      run: |
+        chmod +x scripts/apply-droidspaces-patches.sh
+        ./scripts/apply-droidspaces-patches.sh \
+          "$GITHUB_WORKSPACE/kernel_workspace/android-kernel" \
+          "$GITHUB_WORKSPACE/patches"
+
+    - name: 生成 .config 并合入设备片段
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
+        make O=out ARCH=arm64 ${KERNEL_CONFIG}
+        # LineageOS 的 TARGET_KERNEL_CONFIG 多值即「主 defconfig + 片段」合并语义
+        if [ -x scripts/kconfig/merge_config.sh ]; then
+          ./scripts/kconfig/merge_config.sh -O out -m out/.config "arch/arm64/configs/${KERNEL_CONFIG_FRAGMENT}"
+        else
+          cat "arch/arm64/configs/${KERNEL_CONFIG_FRAGMENT}" >> out/.config
+        fi
+
+    - name: 写入 Docker 配置增量
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        CFG=out/.config
+        ENABLE_USER_NS="${{ github.event.inputs.enable_user_ns || 'false' }}"
+
+        # 只写源码树里真实存在的 Kconfig 符号，避免把无效行塞进 .config
+        SYMS=$(find . -maxdepth 3 -name 'Kconfig*' -type f -print0 2>/dev/null \
+               | xargs -0 grep -hE '^[[:space:]]*config[[:space:]]+[A-Z0-9_]+' 2>/dev/null \
+               | awk '{print $2}' | sort -u)
+        has() { echo "$SYMS" | grep -qx "$1"; }
+        add=0; skip=0
+        set_opt() {
+          k="${1#CONFIG_}"
+          if has "$k"; then
+            sed -i "/^\(# \)\?CONFIG_${k}[= ]/d" "$CFG"
+            echo "CONFIG_${k}=${2}" >> "$CFG"; add=$((add+1))
+          else
+            echo "  跳过 ${k}（源码树无此符号）"; skip=$((skip+1))
+          fi
+        }
+        set_disabled() {
+          k="${1#CONFIG_}"
+          sed -i "/^\(# \)\?CONFIG_${k}[= ]/d" "$CFG"
+          echo "# CONFIG_${k} is not set" >> "$CFG"; add=$((add+1))
+        }
+
+        # 命名空间：实测 /proc/self/ns 只有 cgroup/mnt/net，runc 每次都要 pid/uts/ipc
+        set_opt CONFIG_NAMESPACES y
+        set_opt CONFIG_PID_NS y
+        set_opt CONFIG_UTS_NS y
+        set_opt CONFIG_IPC_NS y
+        [ "$ENABLE_USER_NS" = "true" ] && set_opt CONFIG_USER_NS y || echo "  USER_NS 保持关闭"
+
+        # cgroup：/proc/cgroups 已有 cpu/cpuacct/cpuset/blkio/memory/freezer，缺 device 与 pids
+        set_opt CONFIG_CGROUPS y
+        set_opt CONFIG_CGROUP_DEVICE y
+        set_opt CONFIG_CGROUP_PIDS y
+        set_opt CONFIG_CGROUP_FREEZER y
+        set_opt CONFIG_CGROUP_SCHED y
+        set_opt CONFIG_FAIR_GROUP_SCHED y
+        set_opt CONFIG_CPUSETS y
+        set_opt CONFIG_CGROUP_CPUACCT y
+        set_opt CONFIG_MEMCG y
+        set_opt CONFIG_BLK_CGROUP y
+
+        # 网络：ip_tables_matches 缺 addrtype；缺 veth 则 docker0 无法接容器
+        set_opt CONFIG_VETH y
+        set_opt CONFIG_BRIDGE y
+        set_opt CONFIG_BRIDGE_NETFILTER y
+        set_opt CONFIG_NETFILTER y
+        set_opt CONFIG_NETFILTER_ADVANCED y
+        set_opt CONFIG_NF_CONNTRACK y
+        set_opt CONFIG_IP_NF_IPTABLES y
+        set_opt CONFIG_IP_NF_FILTER y
+        set_opt CONFIG_NF_NAT y
+        set_opt CONFIG_IP_NF_NAT y
+        set_opt CONFIG_IP_NF_TARGET_MASQUERADE y
+        set_opt CONFIG_NETFILTER_XT_MATCH_ADDRTYPE y
+        set_opt CONFIG_NETFILTER_XT_MATCH_CONNTRACK y
+        set_opt CONFIG_NETFILTER_XT_MATCH_STATE y
+        set_opt CONFIG_NETFILTER_XT_TARGET_TCPMSS y
+        set_opt CONFIG_NETFILTER_XT_TARGET_CHECKSUM y
+        set_opt CONFIG_NF_NAT_IPV4 y
+        set_opt CONFIG_NF_NAT_NEEDED y
+
+        # IPC / 文件系统
+        set_opt CONFIG_SYSVIPC y
+        set_opt CONFIG_POSIX_MQUEUE y
+        set_opt CONFIG_OVERLAY_FS y
+        set_opt CONFIG_TMPFS_XATTR y
+        set_opt CONFIG_TMPFS_POSIX_ACL y
+        set_opt CONFIG_KEYS y
+        set_opt CONFIG_SECCOMP y
+        set_opt CONFIG_SECCOMP_FILTER y
+
+        # Android paranoid network 会按 gid 限制联网，容器内会直接没网
+        set_disabled CONFIG_ANDROID_PARANOID_NETWORK
+
+        echo "写入 $add 项，跳过 $skip 项"
+
+    - name: 收敛配置并核对关键项
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
+        make O=out ARCH=arm64 olddefconfig
+        echo "===== 关键配置核对 ====="
+        for k in PID_NS UTS_NS IPC_NS CGROUP_DEVICE CGROUP_PIDS VETH \
+                 NETFILTER_XT_MATCH_ADDRTYPE OVERLAY_FS MEMCG SYSVIPC KSU KSU_SUSFS; do
+          printf '%-34s %s\n' "CONFIG_$k" "$(grep -E "^(# )?CONFIG_${k}(=| is not set)" out/.config | head -1)"
+        done
+        for k in PID_NS UTS_NS IPC_NS CGROUP_DEVICE VETH; do
+          grep -qE "^CONFIG_${k}=y" out/.config || { echo "::error::关键配置缺失 CONFIG_${k}=y"; exit 1; }
+        done
+
+    - name: 设置 ccache 缓存
+      uses: hendrikmuhs/ccache-action@v1.2
+      with:
+        key: build-kernel-lithium-docker-4.4
+        max-size: 2G
+
+    - name: 编译内核
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        export PATH=$GITHUB_WORKSPACE/kernel_workspace/clang-aosp/bin:$GITHUB_WORKSPACE/kernel_workspace/clang-zyc/bin:$PATH
+        export KBUILD_BUILD_USER=lithium KBUILD_BUILD_HOST=docker
+        JOBS=$(nproc --all)
+        make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" \
+          CROSS_COMPILE="aarch64-linux-gnu-" CROSS_COMPILE_ARM32="arm-linux-gnueabi-" \
+          LLVM=1 LLVM_IAS=1 || {
+            echo "::warning::LLVM=1 组合失败，回退 GNU binutils 重试"
+            make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" CLANG_TRIPLE=aarch64-linux-gnu- \
+              CROSS_COMPILE="aarch64-linux-gnu-" CROSS_COMPILE_ARM32="arm-linux-gnueabi-"
+          }
+
+    - name: 检查产物
+      run: |
+        cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
+        ls -la out/arch/arm64/boot/ | head -20
+        test -f "out/arch/arm64/boot/${KERNEL_IMAGE_NAME}" || { echo "::error::未生成 ${KERNEL_IMAGE_NAME}"; exit 1; }
+        stat -c '%n %s 字节' "out/arch/arm64/boot/${KERNEL_IMAGE_NAME}"
+
+    - name: 打包 AnyKernel3
+      run: |
+        set -e
+        cd $GITHUB_WORKSPACE/kernel_workspace
+        git clone --depth=1 https://github.com/osm0sis/AnyKernel3
+        sed -i 's/do.devicecheck=1/do.devicecheck=0/g' AnyKernel3/anykernel.sh
+        sed -i 's!BLOCK=/dev/block/platform/omap/omap_hsmmc.0/by-name/boot;!BLOCK=/dev/block/bootdevice/by-name/boot;!g' AnyKernel3/anykernel.sh
+        sed -i 's/is_slot_device=1;/is_slot_device=0;/g' AnyKernel3/anykernel.sh
+        cp "android-kernel/out/arch/arm64/boot/${KERNEL_IMAGE_NAME}" AnyKernel3/
+        rm -rf AnyKernel3/.git* AnyKernel3/README.md AnyKernel3/ramdisk AnyKernel3/modules AnyKernel3/patch
+        cd AnyKernel3 && zip -r9 "../${KERNEL_ZIP_NAME}.zip" . && cd ..
+        cp "android-kernel/out/arch/arm64/boot/${KERNEL_IMAGE_NAME}" "./${KERNEL_ZIP_NAME}.Image.gz-dtb"
+
+    - name: 上传 Artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ env.KERNEL_ZIP_NAME }}
+        path: |
+          kernel_workspace/${{ env.KERNEL_ZIP_NAME }}.zip
+          kernel_workspace/${{ env.KERNEL_ZIP_NAME }}.Image.gz-dtb
+
+    - name: 发布到 Release
+      if: startsWith(github.ref, 'refs/tags/lithium-')
+      uses: softprops/action-gh-release@v2
+      with:
+        files: |
+          kernel_workspace/${{ env.KERNEL_ZIP_NAME }}.zip
+          kernel_workspace/${{ env.KERNEL_ZIP_NAME }}.Image.gz-dtb
