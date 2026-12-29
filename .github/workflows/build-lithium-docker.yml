@@ -79,36 +79,32 @@ jobs:
         cd $GITHUB_WORKSPACE/kernel_workspace
         git clone ${KERNEL_SOURCE} -b ${KERNEL_SOURCE_BRANCH} android-kernel \
           --depth=1 --recurse-submodules --shallow-submodules
-        # 主仓 gitlink 把 KernelSU 钉在旧提交（KSU_VERSION≈30701），新管理器要求 ≥35080。
-        # 按 A 方案：以 ReSukiSU main 最新为准，浅拉后检出足够新的提交。
+        # 主仓 gitlink 把 KernelSU 钉在 06390a6（2026-08-19，KSU_VERSION=35081 ≥ 35080，
+        # 新管理器要求已满足）。run19 失败教训：KSU 换 main(177b014) + 关 SUSFS + 手写
+        # manual hooks 三变量齐动破坏了原始配方（官方 resukisu-boot.img 用 06390a6 +
+        # MANUAL_HOOK=y + SUSFS=y + 基线自带钩子，真机可开机）。run20 回滚到原始配方。
         KSU_MIN=${KSU_MIN:-35080}
-        # 注意：不能对 --shallow-submodules 的现有仓库做 unshallow/fetch
-        # （会报 "shallow file has changed since we read it"）。直接全新完整 clone，
-        # KSU_VERSION = 30000 + rev-list --count HEAD + 700，必须全历史才数得对。
+        # 不能对 --shallow-submodules 的现有仓库做 unshallow/fetch（会报 shallow file
+        # has changed）。gitlink 已钉在 06390a6 且 KSU_VERSION 计算需要全历史，重新完整
+        # clone 后 checkout 到 gitlink 提交（保持子模块 hash 与主仓一致）。
         rm -rf android-kernel/KernelSU
         git clone https://github.com/ReSukiSU/ReSukiSU android-kernel/KernelSU
+        KSU_SHA=06390a6acbb7e966b3e1cda00fc1b93e89f11086
+        (cd android-kernel/KernelSU && git checkout -q $KSU_SHA)
         cnt=$(cd android-kernel/KernelSU && git rev-list --count HEAD)
         ver=$((30000 + cnt + 700))
-        if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::最新 main 报 $ver < $KSU_MIN"; exit 1; fi
-        echo "KernelSU 更新到 $(cd android-kernel/KernelSU && git log -1 --format='%h %cd' --date=short)，KSU_VERSION=$ver"
+        if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::06390a6 报 $ver < $KSU_MIN"; exit 1; fi
+        echo "KernelSU 固定在 $KSU_SHA（06390a6，2026-08-19），KSU_VERSION=$ver"
         test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
-        # 非 GKI 4.4 必须 manual hook；旧 apply-kernel-fixes.sh 找 drivers/kernelsu 路径已失效。
+        # 06390a6 走 TIF_PROC_NON_PRIVILEGE thread_flag 路线，MANUAL_HOOK + SUSFS=y 双开自洽
+        # （main 的 sucompat.h 才依赖 susfs_*_proc_no_su）。基线树自带全部钩子调用点，
+        # 无需手写补丁。非 GKI 4.4 必须 manual hook。
         # 注意 KERNEL_CONFIG 是相对 arch/arm64/configs/ 的路径（含 vendor/xiaomi/ 前缀），别重复拼。
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         CFG="arch/arm64/configs/${KERNEL_CONFIG}"
         test -f "$CFG" || { echo "::error::defconfig 不存在: $CFG"; exit 1; }
         grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
-        # ReSukiSU main(177b014) 的 SuSFS Inline 分支引用 susfs_*_proc_no_su，
-        # 但基线树 SUSFS v2.2.0 没有这些符号（sucompat.h 编译报 implicit declaration）。
-        # Kbuild 里 MANUAL_HOOK 优先于 SUSFS，显式关掉走 manual hook。
-        sed -i 's/^CONFIG_KSU_SUSFS=y/# CONFIG_KSU_SUSFS is not set/' "$CFG"
         grep -E "^#? ?CONFIG_KSU_(SUSFS|MANUAL_HOOK)" "$CFG" | head
-
-    - name: 应用 BakaSU manual hook 补丁
-      run: |
-        chmod +x scripts/kernel-fix/apply-bakasu-manual-hooks.sh
-        ./scripts/kernel-fix/apply-bakasu-manual-hooks.sh \
-          "$GITHUB_WORKSPACE/kernel_workspace/android-kernel"
 
     - name: 应用 cgroup/runc 定点补丁
       run: |
