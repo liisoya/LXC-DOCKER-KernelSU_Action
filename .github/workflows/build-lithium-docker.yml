@@ -288,8 +288,8 @@ jobs:
     - name: ccache 命中调优（cctv18 经验）
       run: |
         # 每次 run 全新 clone → 所有源文件 mtime 变化，默认按 mtime 判缓存必全 miss。
-        # mtime_check_factor=0 = 完全按内容哈希命中（cctv18 用 faketime 是同一目的的复杂版）。
-        ccache --set-config=mtime_check_factor=0
+        # include_file_mtime/ctime sloppiness = 命中不再受头文件时间戳影响
+        # （cctv18 用 faketime 是同一目的的复杂版）。
         ccache --set-config=compiler_check=content
         ccache --set-config=sloppiness=file_macro,locale,time_macros,include_file_mtime,include_file_ctime,pch_definitions
         ccache --set-config=max_size=3G
