@@ -202,6 +202,35 @@ jobs:
         set_opt CONFIG_NETFILTER_XT_MATCH_COMMENT y
         set_opt CONFIG_DEVPTS_MULTIPLE_INSTANCES y
 
+        # run25：官方 droidspaces check 剩余可修项 + docker 生态 iptables 全家桶
+        # 官方 v8.0.0 check 实测（run24 真机）：MUST 10/10 绿；剩 IPv6 NAT / devtmpfs 两个可修 ✗。
+        # mount API(5.2+)/owner-mapped bind(5.12+) 4.4 结构性无解，官方自带回退，不追。
+        set_opt CONFIG_IP6_NF_IPTABLES y
+        set_opt CONFIG_IP6_NF_NAT y
+        set_opt CONFIG_IP6_NF_TARGET_MASQUERADE y
+        set_opt CONFIG_IP6_NF_FILTER y
+        set_opt CONFIG_IP6_NF_TARGET_REJECT y
+        set_opt CONFIG_NF_CONNTRACK_IPV6 y
+        # devtmpfs：4.4 里 DEVTMPFS 依赖 BASE_FULL（Android 核常关）；只开 DEVTMPFS 不开
+        # DEVTMPFS_MOUNT——/dev 仍由 init 挂 tmpfs，行为不变，仅让 /proc/filesystems 出现 devtmpfs
+        set_opt CONFIG_BASE_FULL y
+        set_opt CONFIG_DEVTMPFS y
+        # ipset + iptables 扩展（docker 生态/NPM 规则常用）
+        set_opt CONFIG_IP_SET y
+        set_opt CONFIG_IP_SET_BITMAP_IP y
+        set_opt CONFIG_IP_SET_HASH_IP y
+        set_opt CONFIG_NETFILTER_XT_SET y
+        set_opt CONFIG_NETFILTER_XT_MATCH_RECENT y
+        set_opt CONFIG_NETFILTER_XT_MATCH_OWNER y
+        set_opt CONFIG_NETFILTER_XT_MATCH_LIMIT y
+        set_opt CONFIG_NETFILTER_XT_MATCH_IPRANGE y
+        set_opt CONFIG_NETFILTER_XT_TARGET_LOG y
+        # cgroup 网络/IO 限额补全
+        set_opt CONFIG_BLK_DEV_THROTTLING y
+        set_opt CONFIG_CGROUP_NET_PRIO y
+        set_opt CONFIG_CGROUP_PERF y
+        set_opt CONFIG_NET_CLS_CGROUP y
+
         # IPC / 文件系统
         set_opt CONFIG_SYSVIPC y
         set_opt CONFIG_POSIX_MQUEUE y
@@ -223,6 +252,10 @@ jobs:
         make O=out ARCH=arm64 olddefconfig
         echo "== olddefconfig 后关键项 =="
         for k in PID_NS UTS_NS IPC_NS USER_NS CGROUPS CGROUP_DEVICE CGROUP_PIDS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP CFS_BANDWIDTH VETH MACVLAN IPVLAN BRIDGE NETFILTER_XT_MATCH_ADDRTYPE NETFILTER_XT_MATCH_COMMENT IP_NF_IPTABLES IP_NF_FILTER IP_NF_NAT IP_NF_TARGET_MASQUERADE OVERLAY_FS SYSVIPC POSIX_MQUEUE TMPFS_XATTR SECCOMP SECCOMP_FILTER KEYS DEVPTS_MULTIPLE_INSTANCES; do
+          printf '%-36s %s\n' "CONFIG_$k" "$(grep -E "^(# )?CONFIG_${k}(=| is not set)" out/.config | head -1)"
+        done
+        echo "== run25 关键项 =="
+        for k in IP6_NF_IPTABLES IP6_NF_NAT IP6_NF_TARGET_MASQUERADE NF_CONNTRACK_IPV6 DEVTMPFS BASE_FULL IP_SET NETFILTER_XT_SET NETFILTER_XT_MATCH_RECENT NETFILTER_XT_MATCH_OWNER BLK_DEV_THROTTLING CGROUP_NET_PRIO CGROUP_PERF NET_CLS_CGROUP; do
           printf '%-36s %s\n' "CONFIG_$k" "$(grep -E "^(# )?CONFIG_${k}(=| is not set)" out/.config | head -1)"
         done
 
@@ -251,6 +284,16 @@ jobs:
       with:
         key: build-kernel-lithium-docker-4.4
         max-size: 2G
+
+    - name: ccache 命中调优（cctv18 经验）
+      run: |
+        # 每次 run 全新 clone → 所有源文件 mtime 变化，默认按 mtime 判缓存必全 miss。
+        # mtime_check_factor=0 = 完全按内容哈希命中（cctv18 用 faketime 是同一目的的复杂版）。
+        ccache --set-config=mtime_check_factor=0
+        ccache --set-config=compiler_check=content
+        ccache --set-config=sloppiness=file_macro,locale,time_macros,include_file_mtime,include_file_ctime,pch_definitions
+        ccache --set-config=max_size=3G
+        ccache -s | head -8
 
     - name: 修正 /proc/config.gz 内嵌配置源
       run: |
