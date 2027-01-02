@@ -24,6 +24,10 @@ on:
         description: '跳过 patches/ 下的 cgroup 定点补丁（true 用于二分验证补丁是否引入 RCU 崩溃）'
         required: false
         default: 'false'
+      enable_ksu:
+        description: 'KernelSU/SUSFS：true（默认，可 root）| false（H-B 二分：验证 KSU/SUSFS 钩子是否为 RCU 回调损坏源）'
+        required: false
+        default: 'true'
   push:
     tags:
       - 'lithium-*'
@@ -95,19 +99,25 @@ jobs:
         # 新管理器要求已满足）。run19 失败教训：KSU 换 main(177b014) + 关 SUSFS + 手写
         # manual hooks 三变量齐动破坏了原始配方（官方 resukisu-boot.img 用 06390a6 +
         # MANUAL_HOOK=y + SUSFS=y + 基线自带钩子，真机可开机）。run20 回滚到原始配方。
-        KSU_MIN=${KSU_MIN:-35080}
-        # 不能对 --shallow-submodules 的现有仓库做 unshallow/fetch（会报 shallow file
-        # has changed）。gitlink 已钉在 06390a6 且 KSU_VERSION 计算需要全历史，重新完整
-        # clone 后 checkout 到 gitlink 提交（保持子模块 hash 与主仓一致）。
-        rm -rf android-kernel/KernelSU
-        git clone https://github.com/ReSukiSU/ReSukiSU android-kernel/KernelSU
-        KSU_SHA=06390a6acbb7e966b3e1cda00fc1b93e89f11086
-        (cd android-kernel/KernelSU && git checkout -q $KSU_SHA)
-        cnt=$(cd android-kernel/KernelSU && git rev-list --count HEAD)
-        ver=$((30000 + cnt + 700))
-        if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::06390a6 报 $ver < $KSU_MIN"; exit 1; fi
-        echo "KernelSU 固定在 $KSU_SHA（06390a6，2026-08-19），KSU_VERSION=$ver"
-        test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
+        EKSU="${{ github.event.inputs.enable_ksu || 'true' }}"
+        if [ "$EKSU" = "true" ]; then
+          KSU_MIN=${KSU_MIN:-35080}
+          # 不能对 --shallow-submodules 的现有仓库做 unshallow/fetch（会报 shallow file
+          # has changed）。gitlink 已钉在 06390a6 且 KSU_VERSION 计算需要全历史，重新完整
+          # clone 后 checkout 到 gitlink 提交（保持子模块 hash 与主仓一致）。
+          rm -rf android-kernel/KernelSU
+          git clone https://github.com/ReSukiSU/ReSukiSU android-kernel/KernelSU
+          KSU_SHA=06390a6acbb7e966b3e1cda00fc1b93e89f11086
+          (cd android-kernel/KernelSU && git checkout -q $KSU_SHA)
+          cnt=$(cd android-kernel/KernelSU && git rev-list --count HEAD)
+          ver=$((30000 + cnt + 700))
+          if [ "$ver" -lt "$KSU_MIN" ]; then echo "::error::06390a6 报 $ver < $KSU_MIN"; exit 1; fi
+          echo "KernelSU 固定在 $KSU_SHA（06390a6，2026-08-19），KSU_VERSION=$ver"
+          test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
+        else
+          echo "enable_ksu=false：移除 KernelSU 子模块，本次为 H-B 二分构建（无 root，仅验证稳定性）"
+          rm -rf android-kernel/KernelSU
+        fi
         # 06390a6 走 TIF_PROC_NON_PRIVILEGE thread_flag 路线，MANUAL_HOOK + SUSFS=y 双开自洽
         # （main 的 sucompat.h 才依赖 susfs_*_proc_no_su）。基线树自带全部钩子调用点，
         # 无需手写补丁。非 GKI 4.4 必须 manual hook。
@@ -115,7 +125,9 @@ jobs:
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         CFG="arch/arm64/configs/${KERNEL_CONFIG}"
         test -f "$CFG" || { echo "::error::defconfig 不存在: $CFG"; exit 1; }
-        grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
+        if [ "$EKSU" = "true" ]; then
+          grep -q "^CONFIG_KSU_MANUAL_HOOK=y" "$CFG" || echo "CONFIG_KSU_MANUAL_HOOK=y" >> "$CFG"
+        fi
         grep -E "^#? ?CONFIG_KSU_(SUSFS|MANUAL_HOOK)" "$CFG" | head
 
     - name: 应用 cgroup/runc 定点补丁
@@ -200,6 +212,17 @@ jobs:
           # PROVE_RCU 依赖 PROVE_LOCKING（lockdep），会明显拖慢开机但只用于诊断
           set_opt CONFIG_PROVE_LOCKING y
           set_opt CONFIG_PROVE_RCU y
+        fi
+
+        # KernelSU/SUSFS：enable_ksu=false 时彻底拿掉（H-B 二分：RCU 回调损坏是否由 KSU/SUSFS 钩子引入）
+        EKSU="${{ github.event.inputs.enable_ksu || 'true' }}"
+        if [ "$EKSU" = "true" ]; then
+          set_opt CONFIG_KSU y
+          set_opt CONFIG_KSU_SUSFS y
+        else
+          set_disabled CONFIG_KSU
+          set_disabled CONFIG_KSU_SUSFS
+          set_disabled CONFIG_KSU_MANUAL_HOOK
         fi
 
         # 命名空间：实测 /proc/self/ns 只有 cgroup/mnt/net，runc 每次都要 pid/uts/ipc
@@ -328,6 +351,13 @@ jobs:
         for k in NAMESPACES PID_NS UTS_NS IPC_NS CGROUPS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP VETH BRIDGE OVERLAY_FS SYSVIPC POSIX_MQUEUE SECCOMP SECCOMP_FILTER; do
           grep -qE "^CONFIG_${k}=y" out/.config || { echo "::error::关键配置缺失 CONFIG_${k}=y"; exit 1; }
         done
+        # H-B 二分构建必须确认 KSU 真的没进 .config，否则这组实验数据无效
+        EKSU="${{ github.event.inputs.enable_ksu || 'true' }}"
+        if [ "$EKSU" = "false" ]; then
+          grep -qE "^# CONFIG_KSU is not set" out/.config \
+            || { echo "::error::enable_ksu=false 但 CONFIG_KSU 仍为 y"; exit 1; }
+          echo "KernelSU: 已关闭（H-B 二分）✓"
+        fi
         # 稳定性门控按输入分支：默认要求 nocb 关闭；调试复现构建要求 nocb 保持开启
         RCU_NOCB="${{ github.event.inputs.rcu_nocb || 'off' }}"
         if [ "$RCU_NOCB" = "on" ]; then
