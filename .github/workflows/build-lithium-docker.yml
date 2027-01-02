@@ -17,7 +17,7 @@ on:
         required: false
         default: 'off'
       kernel_debug:
-        description: '诊断用内存调试：none（正常）| mem（SLUB_DEBUG_ON + DEBUG_OBJECTS_RCU_HEAD + DEBUG_LIST + PROVE_LOCKING/RCU）'
+        description: '诊断用内存调试：none（正常）| slub（SLUB_DEBUG_ON + DEBUG_OBJECTS_RCU_HEAD + DEBUG_LIST，轻量可开机）| mem（额外加 PROVE_LOCKING/RCU，4.4 真机卡 logo）'
         required: false
         default: 'none'
       skip_cgroup_patch:
@@ -115,8 +115,11 @@ jobs:
           echo "KernelSU 固定在 $KSU_SHA（06390a6，2026-08-19），KSU_VERSION=$ver"
           test -d android-kernel/KernelSU/kernel && echo "ReSukiSU 子模块就绪" || { echo "::error::KernelSU 目录缺失"; exit 1; }
         else
-          echo "enable_ksu=false：移除 KernelSU 子模块，本次为 H-B 二分构建（无 root，仅验证稳定性）"
-          rm -rf android-kernel/KernelSU
+          echo "enable_ksu=false：本次为 H-B 二分构建（无 root，仅验证稳定性）"
+          # 不能 rm -rf android-kernel/KernelSU：基线树的 Kconfig/Makefile 里有 source/obj 引用，
+          # 目录消失会让 `make vendor/xiaomi/mi8996_defconfig` 直接 Error 1（run29 之后的失败）。
+          # 正确做法是保留目录、只在 .config 里把 CONFIG_KSU 关掉（见“写入 Docker 配置增量”步）。
+          test -d android-kernel/KernelSU/kernel && echo "KernelSU 目录保留，仅关 CONFIG_KSU"
         fi
         # 06390a6 走 TIF_PROC_NON_PRIVILEGE thread_flag 路线，MANUAL_HOOK + SUSFS=y 双开自洽
         # （main 的 sucompat.h 才依赖 susfs_*_proc_no_su）。基线树自带全部钩子调用点，
@@ -201,7 +204,7 @@ jobs:
         # 诊断内核：崩溃现场只说了“跳到了野地址”，没说谁写坏的 rcu_head。
         # 打开内存调试后，破坏者会在破坏的瞬间被抓住并打印自己的调用栈。
         KDEBUG="${{ github.event.inputs.kernel_debug || 'none' }}"
-        if [ "$KDEBUG" = "mem" ]; then
+        if [ "$KDEBUG" = "mem" ] || [ "$KDEBUG" = "slub" ]; then
           set_opt CONFIG_SLUB_DEBUG y
           set_opt CONFIG_SLUB_DEBUG_ON y
           set_opt CONFIG_DEBUG_OBJECTS y
@@ -209,7 +212,10 @@ jobs:
           set_opt CONFIG_DEBUG_OBJECTS_RCU_HEAD y
           set_opt CONFIG_DEBUG_OBJECTS_ENABLE_DEFAULT 1
           set_opt CONFIG_DEBUG_LIST y
-          # PROVE_RCU 依赖 PROVE_LOCKING（lockdep），会明显拖慢开机但只用于诊断
+        fi
+        if [ "$KDEBUG" = "mem" ]; then
+          # lockdep 组合：4.4 msm8996 上开 PROVE_LOCKING 会卡 logo、USB 不枚举（run30 实测），
+          # 只保留作参考，真机诊断用 kernel_debug=slub。
           set_opt CONFIG_PROVE_LOCKING y
           set_opt CONFIG_PROVE_RCU y
         fi
@@ -370,9 +376,11 @@ jobs:
           echo "RCU nocb: 已关闭 ✓"
         fi
         KDEBUG="${{ github.event.inputs.kernel_debug || 'none' }}"
-        if [ "$KDEBUG" = "mem" ]; then
+        if [ "$KDEBUG" = "mem" ] || [ "$KDEBUG" = "slub" ]; then
           echo "===== 内存调试核对（必须全部为 y） ====="
-          for k in SLUB_DEBUG SLUB_DEBUG_ON DEBUG_OBJECTS DEBUG_OBJECTS_RCU_HEAD DEBUG_LIST PROVE_LOCKING PROVE_RCU; do
+          DK="SLUB_DEBUG SLUB_DEBUG_ON DEBUG_OBJECTS DEBUG_OBJECTS_RCU_HEAD DEBUG_LIST"
+          if [ "$KDEBUG" = "mem" ]; then DK="$DK PROVE_LOCKING PROVE_RCU"; fi
+          for k in $DK; do
             grep -qE "^CONFIG_${k}=y" out/.config \
               || { echo "::error::诊断开关 CONFIG_${k}=y 未生效（依赖不满足？）"; exit 1; }
             echo "  CONFIG_${k}=y"
@@ -417,7 +425,7 @@ jobs:
         # -Werror，qcacld-2.0 这种老 staging 代码里的空参数原型就变成硬错（run28 失败原因）。
         # 诊断构建降级这两个警告，避免为了“抓 bug 的内核”去改驱动代码。
         EXTRA_CFLAGS=""
-        if [ "${{ github.event.inputs.kernel_debug || 'none' }}" = "mem" ]; then
+        if [ "${{ github.event.inputs.kernel_debug || 'none' }}" = "mem" ] || [ "${{ github.event.inputs.kernel_debug || 'none' }}" = "slub" ]; then
           EXTRA_CFLAGS="KCFLAGS=-Wno-error=strict-prototypes -Wno-strict-prototypes"
         fi
         make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" \
