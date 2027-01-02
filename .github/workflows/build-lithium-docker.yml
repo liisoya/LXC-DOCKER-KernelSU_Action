@@ -25,7 +25,7 @@ on:
         required: false
         default: 'false'
       run25_extras:
-        description: 'run25 配置增量（ip6-nat/ipset/devtmpfs/blk-throttling/net_cls_cgroup）：full（默认）| run24（跳过，用于二分定位 RCU 崩溃回归）'
+        description: 'run25 配置增量二分开关：full（默认）| run24（全跳过）| net | cg | net-ip6 | net-dev | net-xt | blk | cgn（单项细二分）'
         required: false
         default: 'full'
       enable_ksu:
@@ -287,9 +287,25 @@ jobs:
         set_opt CONFIG_DEVPTS_MULTIPLE_INSTANCES y
 
         # run25：官方 droidspaces check 剩余可修项 + docker 生态 iptables 全家桶
-        # run25_extras 取值：full（全部）| net（只开 ip6-nat/devtmpfs/ipset/xt）
-        #                  | cg（只开 cgroup 限额补全）| run24（整块跳过）
-        if [ "$RUN25" = "full" ] || [ "$RUN25" = "net" ]; then
+        # run25_extras 取值：full（全部）| run24（整块跳过）| net / cg（粗二分）
+        #                  | net-ip6 / net-dev / net-xt / blk / cgn（单项细二分）
+        # H1(run24配置) 8/8 OK vs diagD(全开) 8次 PANIC=5 -> 元凶确定在下面这些增量里
+        # H_net(ip6+dev+xt) 8/8 OK -> 元凶排除 net 组；剩下 cg 组三选一
+        WANT_IP6=0; WANT_DEV=0; WANT_XT=0; WANT_BLK=0; WANT_CGN=0
+        case "$RUN25" in
+          full)    WANT_IP6=1; WANT_DEV=1; WANT_XT=1; WANT_BLK=1; WANT_CGN=1 ;;
+          net)     WANT_IP6=1; WANT_DEV=1; WANT_XT=1 ;;
+          cg)      WANT_BLK=1; WANT_CGN=1 ;;
+          net-ip6) WANT_IP6=1 ;;
+          net-dev) WANT_DEV=1 ;;
+          net-xt)  WANT_XT=1 ;;
+          blk)     WANT_BLK=1 ;;
+          cgn)     WANT_CGN=1 ;;
+          run24)   : ;;
+          *) echo "::error::未知 run25_extras=$RUN25"; exit 1 ;;
+        esac
+        echo "run25_extras=$RUN25 -> ip6=$WANT_IP6 dev=$WANT_DEV xt=$WANT_XT blk=$WANT_BLK cgn=$WANT_CGN"
+        if [ "$WANT_IP6" = "1" ]; then
           # 官方 v8.0.0 check 实测（run24 真机）：MUST 10/10 绿；剩 IPv6 NAT / devtmpfs 两个可修 ✗。
           # mount API(5.2+)/owner-mapped bind(5.12+) 4.4 结构性无解，官方自带回退，不追。
           set_opt CONFIG_IP6_NF_IPTABLES y
@@ -298,10 +314,14 @@ jobs:
           set_opt CONFIG_IP6_NF_FILTER y
           set_opt CONFIG_IP6_NF_TARGET_REJECT y
           set_opt CONFIG_NF_CONNTRACK_IPV6 y
+        fi
+        if [ "$WANT_DEV" = "1" ]; then
           # devtmpfs：4.4 里 DEVTMPFS 依赖 BASE_FULL（Android 核常关）；只开 DEVTMPFS 不开
           # DEVTMPFS_MOUNT——/dev 仍由 init 挂 tmpfs，行为不变，仅让 /proc/filesystems 出现 devtmpfs
           set_opt CONFIG_BASE_FULL y
           set_opt CONFIG_DEVTMPFS y
+        fi
+        if [ "$WANT_XT" = "1" ]; then
           # ipset + iptables 扩展（docker 生态/NPM 规则常用）
           set_opt CONFIG_IP_SET y
           set_opt CONFIG_IP_SET_BITMAP_IP y
@@ -313,11 +333,15 @@ jobs:
           set_opt CONFIG_NETFILTER_XT_MATCH_IPRANGE y
           set_opt CONFIG_NETFILTER_XT_TARGET_LOG y
         fi
-        if [ "$RUN25" = "full" ] || [ "$RUN25" = "cg" ]; then
-          # cgroup 网络/IO 限额补全
+        if [ "$WANT_BLK" = "1" ]; then
+          # 块设备限速
           set_opt CONFIG_BLK_DEV_THROTTLING y
+        fi
+        if [ "$WANT_CGN" = "1" ]; then
+          # cgroup 网络限额（net_prio / net_cls）+ perf 事件
           set_opt CONFIG_CGROUP_NET_PRIO y
           set_opt CONFIG_NET_CLS_CGROUP y
+          set_opt CONFIG_CGROUP_PERF y
         fi
         echo "run25_extras=$RUN25（run24=整块跳过；net/cg=只开对应子集）"
 
