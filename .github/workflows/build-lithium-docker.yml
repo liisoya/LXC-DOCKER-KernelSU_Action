@@ -20,6 +20,10 @@ on:
         description: '诊断用内存调试：none（正常）| mem（SLUB_DEBUG_ON + DEBUG_OBJECTS_RCU_HEAD + DEBUG_LIST + PROVE_LOCKING/RCU）'
         required: false
         default: 'none'
+      skip_cgroup_patch:
+        description: '跳过 patches/ 下的 cgroup 定点补丁（true 用于二分验证补丁是否引入 RCU 崩溃）'
+        required: false
+        default: 'false'
   push:
     tags:
       - 'lithium-*'
@@ -116,6 +120,11 @@ jobs:
 
     - name: 应用 cgroup/runc 定点补丁
       run: |
+        SKIP_CG="${{ github.event.inputs.skip_cgroup_patch || 'false' }}"
+        if [ "$SKIP_CG" = "true" ]; then
+          echo "skip_cgroup_patch=true：本次不打 cgroup 补丁（二分实验组）"
+          exit 0
+        fi
         chmod +x scripts/apply-droidspaces-patches.sh
         ./scripts/apply-droidspaces-patches.sh \
           "$GITHUB_WORKSPACE/kernel_workspace/android-kernel" \
@@ -374,9 +383,16 @@ jobs:
         export PATH="${TOOLCHAIN_BIN:-/usr/bin}:$PATH"
         export KBUILD_BUILD_USER=lithium KBUILD_BUILD_HOST=docker
         JOBS=$(nproc --all)
+        # 诊断内核会把 SLUB/DEBUG_OBJECTS 打开，某些配置组合会让 KBUILD_CFLAGS 带上
+        # -Werror，qcacld-2.0 这种老 staging 代码里的空参数原型就变成硬错（run28 失败原因）。
+        # 诊断构建降级这两个警告，避免为了“抓 bug 的内核”去改驱动代码。
+        EXTRA_CFLAGS=""
+        if [ "${{ github.event.inputs.kernel_debug || 'none' }}" = "mem" ]; then
+          EXTRA_CFLAGS="KCFLAGS=-Wno-error=strict-prototypes -Wno-strict-prototypes"
+        fi
         make -j"$JOBS" O=out ARCH=arm64 CC="ccache clang" \
           CROSS_COMPILE="aarch64-linux-gnu-" CROSS_COMPILE_ARM32="arm-linux-gnueabi-" \
-          LLVM=1 LLVM_IAS=1
+          LLVM=1 LLVM_IAS=1 $EXTRA_CFLAGS
 
     - name: 检查产物
       run: |
