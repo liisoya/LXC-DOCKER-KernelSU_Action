@@ -152,6 +152,16 @@ jobs:
         set_disabled CONFIG_LTO_CLANG
         set_disabled CONFIG_LTO_CLANG_THIN
 
+        # RCU callback offload (nocb) 在 4.4 CIP 上不稳定：2027-01-02 pstore 现场
+        # ['12.78s] CPU:0 PID:25 Comm: rcuop/2 · Unable to handle kernel paging request at
+        #  ffffffc164edbe00 · LR rcu_nocb_kthread+0x46c · Internal error: Oops - BUG: 8600000e'
+        # 即 rcu_nocb_kthread 调用了一个被写坏的回调函数指针 → Fatal exception in interrupt。
+        # CONFIG_RCU_NOCB_CPU_ALL=y 时所有 CPU 的回调都丢给 rcuo/N 线程，这条路径在
+        # 4.4 缺乏后续修复；关掉后回调回到常规 softirq 路径（nocb 只是省电优化，
+        # 关掉不影响功能，代价是空闲态功耗略高）。
+        set_disabled CONFIG_RCU_NOCB_CPU_ALL
+        set_disabled CONFIG_RCU_NOCB_CPU
+
         # 命名空间：实测 /proc/self/ns 只有 cgroup/mnt/net，runc 每次都要 pid/uts/ipc
         set_opt CONFIG_NAMESPACES y
         set_opt CONFIG_PID_NS y
@@ -278,6 +288,10 @@ jobs:
         for k in NAMESPACES PID_NS UTS_NS IPC_NS CGROUPS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP VETH BRIDGE OVERLAY_FS SYSVIPC POSIX_MQUEUE SECCOMP SECCOMP_FILTER; do
           grep -qE "^CONFIG_${k}=y" out/.config || { echo "::error::关键配置缺失 CONFIG_${k}=y"; exit 1; }
         done
+        # run27 稳定性门控：RCU nocb offload 必须关闭，否则 rcuop/N 会在回调指针损坏时 panic
+        grep -qE "^# CONFIG_RCU_NOCB_CPU(_ALL)? is not set" out/.config \
+          || { echo "::error::CONFIG_RCU_NOCB_CPU_ALL 未关闭，rcuop panic 会重现"; exit 1; }
+        echo "RCU nocb: 已关闭 ✓"
 
     - name: 设置 ccache 缓存
       uses: hendrikmuhs/ccache-action@v1.2
