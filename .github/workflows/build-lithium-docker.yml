@@ -24,6 +24,10 @@ on:
         description: '跳过 patches/ 下的 cgroup 定点补丁（true 用于二分验证补丁是否引入 RCU 崩溃）'
         required: false
         default: 'false'
+      run25_extras:
+        description: 'run25 配置增量（ip6-nat/ipset/devtmpfs/blk-throttling/net_cls_cgroup）：full（默认）| run24（跳过，用于二分定位 RCU 崩溃回归）'
+        required: false
+        default: 'full'
       enable_ksu:
         description: 'KernelSU/SUSFS：true（默认，可 root）| false（H-B 二分：验证 KSU/SUSFS 钩子是否为 RCU 回调损坏源）'
         required: false
@@ -163,6 +167,7 @@ jobs:
         cd $GITHUB_WORKSPACE/kernel_workspace/android-kernel
         CFG=out/.config
         ENABLE_USER_NS="${{ github.event.inputs.enable_user_ns || 'false' }}"
+        RUN25="${{ github.event.inputs.run25_extras || 'full' }}"
 
         # 不要用 find -maxdepth 3 去扫 Kconfig：init/Kconfig 在第 2 层、drivers 下更深，
         # 活跃符号必须交给 olddefconfig 用真实 Kconfig 解析（未声明符号会被直接丢弃，
@@ -282,6 +287,8 @@ jobs:
         set_opt CONFIG_DEVPTS_MULTIPLE_INSTANCES y
 
         # run25：官方 droidspaces check 剩余可修项 + docker 生态 iptables 全家桶
+        # run25_extras=run24 时整块跳过（二分实验：验证 run24→run26 之间哪项引入了 RCU 崩溃）
+        if [ "$RUN25" = "full" ]; then
         # 官方 v8.0.0 check 实测（run24 真机）：MUST 10/10 绿；剩 IPv6 NAT / devtmpfs 两个可修 ✗。
         # mount API(5.2+)/owner-mapped bind(5.12+) 4.4 结构性无解，官方自带回退，不追。
         set_opt CONFIG_IP6_NF_IPTABLES y
@@ -309,6 +316,9 @@ jobs:
         set_opt CONFIG_CGROUP_NET_PRIO y
         set_opt CONFIG_CGROUP_PERF y
         set_opt CONFIG_NET_CLS_CGROUP y
+        else
+          echo "run25_extras=run24：跳过 run25 配置增量（ip6-nat/ipset/devtmpfs/blk-throttling/net_cls_cgroup）"
+        fi
 
         # IPC / 文件系统
         set_opt CONFIG_SYSVIPC y
