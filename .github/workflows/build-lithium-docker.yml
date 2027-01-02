@@ -287,38 +287,39 @@ jobs:
         set_opt CONFIG_DEVPTS_MULTIPLE_INSTANCES y
 
         # run25：官方 droidspaces check 剩余可修项 + docker 生态 iptables 全家桶
-        # run25_extras=run24 时整块跳过（二分实验：验证 run24→run26 之间哪项引入了 RCU 崩溃）
-        if [ "$RUN25" = "full" ]; then
-        # 官方 v8.0.0 check 实测（run24 真机）：MUST 10/10 绿；剩 IPv6 NAT / devtmpfs 两个可修 ✗。
-        # mount API(5.2+)/owner-mapped bind(5.12+) 4.4 结构性无解，官方自带回退，不追。
-        set_opt CONFIG_IP6_NF_IPTABLES y
-        set_opt CONFIG_IP6_NF_NAT y
-        set_opt CONFIG_IP6_NF_TARGET_MASQUERADE y
-        set_opt CONFIG_IP6_NF_FILTER y
-        set_opt CONFIG_IP6_NF_TARGET_REJECT y
-        set_opt CONFIG_NF_CONNTRACK_IPV6 y
-        # devtmpfs：4.4 里 DEVTMPFS 依赖 BASE_FULL（Android 核常关）；只开 DEVTMPFS 不开
-        # DEVTMPFS_MOUNT——/dev 仍由 init 挂 tmpfs，行为不变，仅让 /proc/filesystems 出现 devtmpfs
-        set_opt CONFIG_BASE_FULL y
-        set_opt CONFIG_DEVTMPFS y
-        # ipset + iptables 扩展（docker 生态/NPM 规则常用）
-        set_opt CONFIG_IP_SET y
-        set_opt CONFIG_IP_SET_BITMAP_IP y
-        set_opt CONFIG_IP_SET_HASH_IP y
-        set_opt CONFIG_NETFILTER_XT_SET y
-        set_opt CONFIG_NETFILTER_XT_MATCH_RECENT y
-        set_opt CONFIG_NETFILTER_XT_MATCH_OWNER y
-        set_opt CONFIG_NETFILTER_XT_MATCH_LIMIT y
-        set_opt CONFIG_NETFILTER_XT_MATCH_IPRANGE y
-        set_opt CONFIG_NETFILTER_XT_TARGET_LOG y
-        # cgroup 网络/IO 限额补全
-        set_opt CONFIG_BLK_DEV_THROTTLING y
-        set_opt CONFIG_CGROUP_NET_PRIO y
-        set_opt CONFIG_CGROUP_PERF y
-        set_opt CONFIG_NET_CLS_CGROUP y
-        else
-          echo "run25_extras=run24：跳过 run25 配置增量（ip6-nat/ipset/devtmpfs/blk-throttling/net_cls_cgroup）"
+        # run25_extras 取值：full（全部）| net（只开 ip6-nat/devtmpfs/ipset/xt）
+        #                  | cg（只开 cgroup 限额补全）| run24（整块跳过）
+        if [ "$RUN25" = "full" ] || [ "$RUN25" = "net" ]; then
+          # 官方 v8.0.0 check 实测（run24 真机）：MUST 10/10 绿；剩 IPv6 NAT / devtmpfs 两个可修 ✗。
+          # mount API(5.2+)/owner-mapped bind(5.12+) 4.4 结构性无解，官方自带回退，不追。
+          set_opt CONFIG_IP6_NF_IPTABLES y
+          set_opt CONFIG_IP6_NF_NAT y
+          set_opt CONFIG_IP6_NF_TARGET_MASQUERADE y
+          set_opt CONFIG_IP6_NF_FILTER y
+          set_opt CONFIG_IP6_NF_TARGET_REJECT y
+          set_opt CONFIG_NF_CONNTRACK_IPV6 y
+          # devtmpfs：4.4 里 DEVTMPFS 依赖 BASE_FULL（Android 核常关）；只开 DEVTMPFS 不开
+          # DEVTMPFS_MOUNT——/dev 仍由 init 挂 tmpfs，行为不变，仅让 /proc/filesystems 出现 devtmpfs
+          set_opt CONFIG_BASE_FULL y
+          set_opt CONFIG_DEVTMPFS y
+          # ipset + iptables 扩展（docker 生态/NPM 规则常用）
+          set_opt CONFIG_IP_SET y
+          set_opt CONFIG_IP_SET_BITMAP_IP y
+          set_opt CONFIG_IP_SET_HASH_IP y
+          set_opt CONFIG_NETFILTER_XT_SET y
+          set_opt CONFIG_NETFILTER_XT_MATCH_RECENT y
+          set_opt CONFIG_NETFILTER_XT_MATCH_OWNER y
+          set_opt CONFIG_NETFILTER_XT_MATCH_LIMIT y
+          set_opt CONFIG_NETFILTER_XT_MATCH_IPRANGE y
+          set_opt CONFIG_NETFILTER_XT_TARGET_LOG y
         fi
+        if [ "$RUN25" = "full" ] || [ "$RUN25" = "cg" ]; then
+          # cgroup 网络/IO 限额补全
+          set_opt CONFIG_BLK_DEV_THROTTLING y
+          set_opt CONFIG_CGROUP_NET_PRIO y
+          set_opt CONFIG_NET_CLS_CGROUP y
+        fi
+        echo "run25_extras=$RUN25（run24=整块跳过；net/cg=只开对应子集）"
 
         # IPC / 文件系统
         set_opt CONFIG_SYSVIPC y
