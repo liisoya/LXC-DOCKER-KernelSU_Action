@@ -12,6 +12,14 @@ on:
         description: '启用 USER_NS（rootful docker 不需要，默认 false）'
         required: false
         default: 'false'
+      rcu_nocb:
+        description: 'RCU nocb offload：off（run27 起的默认，回调走 softirq）| on（run26 基线，用于复现崩溃）'
+        required: false
+        default: 'off'
+      kernel_debug:
+        description: '诊断用内存调试：none（正常）| mem（SLUB_DEBUG_ON + DEBUG_OBJECTS_RCU_HEAD + DEBUG_LIST + PROVE_LOCKING/RCU）'
+        required: false
+        default: 'none'
   push:
     tags:
       - 'lithium-*'
@@ -159,8 +167,31 @@ jobs:
         # CONFIG_RCU_NOCB_CPU_ALL=y 时所有 CPU 的回调都丢给 rcuo/N 线程，这条路径在
         # 4.4 缺乏后续修复；关掉后回调回到常规 softirq 路径（nocb 只是省电优化，
         # 关掉不影响功能，代价是空闲态功耗略高）。
-        set_disabled CONFIG_RCU_NOCB_CPU_ALL
-        set_disabled CONFIG_RCU_NOCB_CPU
+        RCU_NOCB="${{ github.event.inputs.rcu_nocb || 'off' }}"
+        if [ "$RCU_NOCB" = "on" ]; then
+          # run26 基线：保留 nocb 以复现崩溃现场（调试内核用）
+          set_opt CONFIG_RCU_NOCB_CPU y
+          set_opt CONFIG_RCU_NOCB_CPU_ALL y
+        else
+          set_disabled CONFIG_RCU_NOCB_CPU_ALL
+          set_disabled CONFIG_RCU_NOCB_CPU
+        fi
+
+        # 诊断内核：崩溃现场只说了“跳到了野地址”，没说谁写坏的 rcu_head。
+        # 打开内存调试后，破坏者会在破坏的瞬间被抓住并打印自己的调用栈。
+        KDEBUG="${{ github.event.inputs.kernel_debug || 'none' }}"
+        if [ "$KDEBUG" = "mem" ]; then
+          set_opt CONFIG_SLUB_DEBUG y
+          set_opt CONFIG_SLUB_DEBUG_ON y
+          set_opt CONFIG_DEBUG_OBJECTS y
+          set_opt CONFIG_DEBUG_OBJECTS_FREE y
+          set_opt CONFIG_DEBUG_OBJECTS_RCU_HEAD y
+          set_opt CONFIG_DEBUG_OBJECTS_ENABLE_DEFAULT 1
+          set_opt CONFIG_DEBUG_LIST y
+          # PROVE_RCU 依赖 PROVE_LOCKING（lockdep），会明显拖慢开机但只用于诊断
+          set_opt CONFIG_PROVE_LOCKING y
+          set_opt CONFIG_PROVE_RCU y
+        fi
 
         # 命名空间：实测 /proc/self/ns 只有 cgroup/mnt/net，runc 每次都要 pid/uts/ipc
         set_opt CONFIG_NAMESPACES y
@@ -288,10 +319,26 @@ jobs:
         for k in NAMESPACES PID_NS UTS_NS IPC_NS CGROUPS CGROUP_FREEZER CPUSETS CGROUP_CPUACCT MEMCG BLK_CGROUP VETH BRIDGE OVERLAY_FS SYSVIPC POSIX_MQUEUE SECCOMP SECCOMP_FILTER; do
           grep -qE "^CONFIG_${k}=y" out/.config || { echo "::error::关键配置缺失 CONFIG_${k}=y"; exit 1; }
         done
-        # run27 稳定性门控：RCU nocb offload 必须关闭，否则 rcuop/N 会在回调指针损坏时 panic
-        grep -qE "^# CONFIG_RCU_NOCB_CPU(_ALL)? is not set" out/.config \
-          || { echo "::error::CONFIG_RCU_NOCB_CPU_ALL 未关闭，rcuop panic 会重现"; exit 1; }
-        echo "RCU nocb: 已关闭 ✓"
+        # 稳定性门控按输入分支：默认要求 nocb 关闭；调试复现构建要求 nocb 保持开启
+        RCU_NOCB="${{ github.event.inputs.rcu_nocb || 'off' }}"
+        if [ "$RCU_NOCB" = "on" ]; then
+          grep -qE "^CONFIG_RCU_NOCB_CPU_ALL=y" out/.config \
+            || { echo "::error::本次为复现构建，CONFIG_RCU_NOCB_CPU_ALL 必须为 y"; exit 1; }
+          echo "RCU nocb: 保持开启（复现基线）✓"
+        else
+          grep -qE "^# CONFIG_RCU_NOCB_CPU(_ALL)? is not set" out/.config \
+            || { echo "::error::CONFIG_RCU_NOCB_CPU_ALL 未关闭，rcuop panic 会重现"; exit 1; }
+          echo "RCU nocb: 已关闭 ✓"
+        fi
+        KDEBUG="${{ github.event.inputs.kernel_debug || 'none' }}"
+        if [ "$KDEBUG" = "mem" ]; then
+          echo "===== 内存调试核对（必须全部为 y） ====="
+          for k in SLUB_DEBUG SLUB_DEBUG_ON DEBUG_OBJECTS DEBUG_OBJECTS_RCU_HEAD DEBUG_LIST PROVE_LOCKING PROVE_RCU; do
+            grep -qE "^CONFIG_${k}=y" out/.config \
+              || { echo "::error::诊断开关 CONFIG_${k}=y 未生效（依赖不满足？）"; exit 1; }
+            echo "  CONFIG_${k}=y"
+          done
+        fi
 
     - name: 设置 ccache 缓存
       uses: hendrikmuhs/ccache-action@v1.2
